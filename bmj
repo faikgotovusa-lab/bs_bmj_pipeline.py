@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""
+bs_bmj_pipeline.py
+Pipeline to generate bs_bmj.json / bs_bmj_top300.json from
+data/bs_lemma_freq_top20k.tsv (commit cebbe27f7...).
+
+Usage:
+  python3 bs_bmj_pipeline.py --input data/bs_lemma_freq_top20k.tsv --out bs_bmj_top300.json --top 300
+"""
+import argparse
+import csv
+import json
+import unicodedata
+import re
+from collections import defaultdict
+import hashlib
+import sys
+
+ALLOWED_POS = {"NOUN", "VERB", "ADJ", "ADV", "PRON", "NUM"}
+EXCLUDE_FLAGS = {"abbrev", "unit"}
+
+COMMON_UNITS = {"km","m","kg","g","l","cm","mm","ha","km2","€","eur"}
+
+DIGRAPHS = {"dž":"DŽ", "lj":"LJ", "nj":"NJ"}
+
+def normalize(text):
+    return unicodedata.normalize("NFC", text)
+
+def tokenize_greedy(word):
+    w = word
+    w_lower = w.lower()
+    tokens = []
+    i = 0
+    while i < len(w):
+        if i+1 < len(w):
+            pair = w_lower[i:i+2]
+            if pair in DIGRAPHS:
+                tokens.append(DIGRAPHS[pair])
+                i += 2
+                continue
+        ch = w[i]
+        tokens.append(ch.upper())
+        i += 1
+    return tokens
+
+def detect_flags(lemma):
+    flags = []
+    if re.search(r'[./]', lemma):
+        flags.append("abbrev")
+    if lemma.lower() in COMMON_UNITS:
+        flags.append("unit")
+    if len(lemma) == 1 and lemma.isalpha():
+        flags.append("abbrev")
+    if lemma.isupper() and len(lemma) <= 4 and any(c.isalpha() for c in lemma):
+        flags.append("abbrev")
+    return sorted(set(flags))
+
+def read_tsv(path):
+    rows = []
+    with open(path, "r", encoding="utf-8") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        for r in reader:
+            rows.append({k: (v if v is not None else "") for k,v in r.items()})
+    return rows
+
+def build_lemma_index(rows):
+    index = {}
+    for r in rows:
+        lemma = normalize(r["lemma"])
+        upos = r.get("upos","").strip()
+        count = int(r.get("count","0") or 0)
+        rank = int(r.get("rank","0") or 0)
+        if lemma not in index:
+            index[lemma] = {"count":0, "pos": set(), "orig_ranks": [], "sample": lemma}
+        index[lemma]["count"] += count
+        if upos:
+            index[lemma]["pos"].add(upos)
+        if rank:
+            index[lemma]["orig_ranks"].append(rank)
+    return index
+
+def filter_and_export(index, top_n=None, out_path="bs_bmj.json", source="sassmilic/bosnian-frequency-list-generator"):
+    # Step: remove lemmas that do NOT have any allowed POS
+    filtered = {}
+    for lemma, data in index.items():
+        if data["pos"] & ALLOWED_POS:
+            filtered[lemma] = data
+    # Step: detect flags and exclude those with abbrev/unit
+    final = {}
+    for lemma, data in filtered.items():
+        flags = detect_flags(lemma)
+        if any(f in EXCLUDE_FLAGS for f in flags):
+            continue
+        final[lemma] = {**data, "flags": flags}
+    # Build output list with tokenization and length/xlen
+    out_list = []
+    for lemma, data in final.items():
+        tokens = tokenize_greedy(lemma)
+        length = len(normalize(lemma))
+        xlen = len(tokens)
+        pos_filtered = sorted(list(set(data["pos"]) & ALLOWED_POS))  # <-- only allowed POS
+        out_list.append({
+            "word": lemma,
+            "lemma": lemma,
+            "pos": pos_filtered,
+            "count": int(data["count"]),
+            "orig_ranks": sorted(data.get("orig_ranks", [])),
+            "length": length,
+            "xlen": xlen,
+            "tokens": tokens,
+            "flags": data.get("flags", []),
+            "source": source
+        })
+    # Step: sort by count desc and assign continuous ranks
+    out_list.sort(key=lambda x: (-x["count"], x["word"]))
+    for i, item in enumerate(out_list, start=1):
+        item["rank"] = i
+    # trim to top_n if requested
+    if top_n:
+        out_list = out_list[:top_n]
+    # final consistency check
+    for item in out_list:
+        if not set(item["pos"]) & ALLOWED_POS:
+            raise RuntimeError(f"Item {item['word']} passed filter but has no allowed POS: {item['pos']}")
+        if any(f in EXCLUDE_FLAGS for f in item.get("flags", [])):
+            raise RuntimeError(f"Item {item['word']} contains excluded flags: {item['flags']}")
+    # write JSON
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(out_list, f, ensure_ascii=False, indent=2)
+    # compute SHA256
+    h = hashlib.sha256()
+    with open(out_path, "rb") as f:
+        while True:
+            chunk = f.read(8192)
+            if not chunk:
+                break
+            h.update(chunk)
+    sha256 = h.hexdigest()
+    print(f"Wrote {out_path} ({len(out_list)} items). SHA256: {sha256}")
+    return out_path, sha256
+
+def dz_test_examples(index):
+    examples = []
+    for lemma in index.keys():
+        if "dž" in lemma.lower():
+            examples.append(lemma)
+            if len(examples) >= 10:
+                break
+    return examples
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", required=True, help="Path to bs_lemma_freq_top20k.tsv")
+    parser.add_argument("--out", default="bs_bmj_top300.json", help="Output JSON path")
+    parser.add_argument("--top", type=int, default=300, help="Top N to export (omit for full)")
+    args = parser.parse_args()
+
+    rows = read_tsv(args.input)
+    index = build_lemma_index(rows)
+
+    dz_examples = dz_test_examples(index)
+    if dz_examples:
+        print("DŽ examples found in source (showing tokenization):")
+        for e in dz_examples[:10]:
+            print("  ", e, "->", tokenize_greedy(e))
+
+    out_path, sha256 = filter_and_export(index, top_n=args.top, out_path=args.out)
+    print("Done.")
+    print(out_path, sha256)
+
+if __name__ == "__main__":
+    main()
